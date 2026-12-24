@@ -14,19 +14,10 @@ on:
         type: boolean
         default: false
       source_branch:
-        description: Android source branch
-        type: string
+        description: Source branch
+        type: choice
+        options: [fyusy, fsy-w, main]
         default: fyusy
-      source_sha:
-        description: Optional Android commit SHA (overrides Android branch)
-        type: string
-      windows_branch:
-        description: Windows source branch
-        type: string
-        default: fsy-w
-      windows_sha:
-        description: Optional Windows commit SHA (overrides Windows branch)
-        type: string
       build_type:
         description: Android APK type (Windows always builds x64 Release)
         type: choice
@@ -39,7 +30,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: fcboard-${{ inputs.build_target }}-${{ inputs.source_sha || inputs.source_branch }}-${{ inputs.windows_sha || inputs.windows_branch }}-${{ inputs.build_type }}-${{ inputs.check_only }}
+  group: fcboard-${{ inputs.build_target }}-${{ inputs.source_branch }}-${{ inputs.build_type }}-${{ inputs.check_only }}
   cancel-in-progress: true
 
 env:
@@ -52,7 +43,6 @@ jobs:
     timeout-minutes: 5
     outputs:
       revision: ${{ steps.source.outputs.revision }}
-      windows_revision: ${{ steps.source.outputs.windows_revision }}
       version: ${{ steps.version.outputs.version }}
       code: ${{ steps.version.outputs.code }}
     steps:
@@ -62,11 +52,7 @@ jobs:
         shell: bash
         env:
           PRIVATE_KEY: ${{ secrets.SSH_KEY }}
-          TARGET: ${{ inputs.build_target }}
           SOURCE_BRANCH: ${{ inputs.source_branch }}
-          SOURCE_SHA: ${{ inputs.source_sha }}
-          WINDOWS_BRANCH: ${{ inputs.windows_branch }}
-          WINDOWS_SHA: ${{ inputs.windows_sha }}
         run: |
           set -euo pipefail
           umask 077
@@ -82,44 +68,15 @@ jobs:
           export GIT_SSH_COMMAND="ssh -F /dev/null -i '$dir/key' -o IdentitiesOnly=yes -o BatchMode=yes -o HostKeyAlgorithms=ssh-ed25519 -o StrictHostKeyChecking=yes -o UserKnownHostsFile='$dir/hosts'"
           repo=git@github.com:oliid0/fjy.git
           if [[ "$GITHUB_JOB" == source ]]; then
-            if ! git ls-remote --heads "$repo" >"$dir/heads" 2>/dev/null; then
-              echo "::error::SSH_KEY cannot read the private source repository."
-              exit 1
-            fi
-            resolve_branch() {
-              local output=$1 platform=$2 branch=$3 ref=$4
-              if [[ -z "$ref" ]] && git check-ref-format "refs/heads/$branch" >/dev/null 2>&1; then
-                ref=$(awk -v branch="refs/heads/$branch" '$2 == branch {print $1}' "$dir/heads")
-              fi
-              if [[ ! "$ref" =~ ^[0-9a-f]{40}$ ]]; then
-                echo "::error::$platform source branch not found or invalid revision."
-                exit 1
-              fi
-              echo "$output=$ref" >> "$GITHUB_OUTPUT"
-            }
-            if [[ "$TARGET" != windows ]]; then
-              resolve_branch revision Android "$SOURCE_BRANCH" "$SOURCE_SHA"
-            fi
-            if [[ "$TARGET" != android ]]; then
-              resolve_branch windows_revision Windows "$WINDOWS_BRANCH" "$WINDOWS_SHA"
-            fi
+            revision=$(git ls-remote --exit-code --heads "$repo" "refs/heads/$SOURCE_BRANCH" | cut -f1)
+            echo "revision=$revision" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          [[ "$REVISION" =~ ^[0-9a-f]{40}$ ]]
           git init -q
           if ! git fetch -q --no-tags --depth=1 "$repo" "$REVISION" >/dev/null 2>&1 ||
              ! git -c core.autocrlf=false -c core.longpaths=true checkout --detach -q FETCH_HEAD >/dev/null 2>&1 ||
              [[ "$(git rev-parse HEAD)" != "$REVISION" ]]; then
             echo "::error::Unable to fetch and check out the selected private revision."
-            exit 1
-          fi
-          if [[ "$RUNNER_OS" == Windows ]]; then
-            if [[ ! -f windows/npm-shrinkwrap.json || ! -f windows/src-tauri/Cargo.lock || ! -f windows/package-portable.ps1 ]]; then
-              echo "::error::Select a source branch with the Windows project."
-              exit 1
-            fi
-          elif [[ ! -f android/gradlew || ! -f app/package.json ]]; then
-            echo "::error::Select a source branch with the Android project."
             exit 1
           fi
       - name: Resolve the version for all selected platforms
@@ -142,7 +99,7 @@ jobs:
 
   check:
     needs: source
-    if: inputs.check_only && inputs.build_target != 'windows'
+    if: inputs.check_only
     env:
       REVISION: ${{ needs.source.outputs.revision }}
     runs-on: ubuntu-24.04
@@ -150,7 +107,7 @@ jobs:
     steps:
       - *source
       - name: Verify Release signing credentials
-        if: inputs.build_type == 'release'
+        if: inputs.build_target != 'windows' && inputs.build_type == 'release'
         env:
           KEYSTORE: ${{ secrets.FCBOARD_RELEASE_KEYSTORE_BASE64 }}
           STORE_PASSWORD: ${{ secrets.FCBOARD_RELEASE_KEYSTORE_PASSWORD }}
@@ -174,16 +131,6 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-  check_windows:
-    needs: source
-    if: inputs.check_only && inputs.build_target != 'android'
-    env:
-      REVISION: ${{ needs.source.outputs.windows_revision }}
-    runs-on: windows-2025
-    timeout-minutes: 10
-    steps:
-      - *source
-
   windows:
     needs: source
     if: ${{ !inputs.check_only && inputs.build_target != 'android' }}
@@ -193,7 +140,7 @@ jobs:
       run:
         shell: bash
     env:
-      REVISION: ${{ needs.source.outputs.windows_revision }}
+      REVISION: ${{ needs.source.outputs.revision }}
       NODE_OPTIONS: "--max-old-space-size=7168"
       VITE_PEER_SIGNAL_ORIGIN: ${{ vars.FCBOARD_PEER_SIGNAL_ORIGIN }}
       VITE_APP_ENABLE_TRACKING: "false"
