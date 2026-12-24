@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       check_only:
-        description: Verify SSH access and encrypted artifact delivery without building
+        description: Check SSH and optionally Release signing without building
         type: boolean
         default: false
       source_branch:
@@ -33,31 +33,6 @@ env:
   NODE_USE_ENV_PROXY: "1"
   SOURCE_BRANCH: ${{ inputs.source_branch }}
   SOURCE_SHA: ${{ inputs.source_sha }}
-  RECIPIENT: |
-    -----BEGIN CERTIFICATE-----
-    MIID+DCCAmCgAwIBAgIUY3QazpCcmWCJ/TyaEznXoL+Juq4wDQYJKoZIhvcNAQEL
-    BQAwHDEaMBgGA1UEAwwRRmNib2FyZCBhcnRpZmFjdHMwHhcNMjYxMjI0MTI1MjA5
-    WhcNMzYxMjIxMTI1MjA5WjAcMRowGAYDVQQDDBFGY2JvYXJkIGFydGlmYWN0czCC
-    AaIwDQYJKoZIhvcNAQEBBQADggGPADCCAYoCggGBANtfY94lkrcC7dUv5WXot/Do
-    4izDf30uMiu5QmnWLOG33fz3RPFBwDuGnAoanO3Yt/1++n7qCWGFIrQviJ3F0eVt
-    aXru/cJfZOWEoFhDZUEekWfS6WoeKdC0LsCW0AnZeTluBAsFX41vkpwLcH9Nsp+f
-    K0nJbgmG7OwgpdOxVnYk2nqyIWQMfNe1zttFCe+A9raXhiqKUD0BOjl6AIaCqKEd
-    hm9ykJGhMI14ekMRmjZsUR9V5RmhUjacLuJA8z2wkbe5IFubFNuMt8W9K8Qg1E/3
-    qCsDFyPdybJ89CGcj5PyHNs385tdmb+bs6UP/oD81ds3eqtPWUFKfNBo1qBMzJ8P
-    sUcNcYoXLa71C/OXyQ8BJknPDLwVuiV8w8uy2B41bUXrbGeqH1E04y5vYhSFiulU
-    1VZsGKzy8wTDYnoMGEzdRRaguvEh7NjfkUV8fzGt+Y+OFeyNNupaWYApX5Fmyib1
-    Av+ztU23WGdqCeRwnhMIvYkehvKRMiVCC/RY4ko0cQIDAQABozIwMDAdBgNVHQ4E
-    FgQUBQM0otl1hQQHU1ZW9IYHOYIpBO0wDwYDVR0TAQH/BAUwAwEB/zANBgkqhkiG
-    9w0BAQsFAAOCAYEAuElrJazegKhV058XFe7BjW3ahV7YsFrdH8zY9A+d98pQ20iI
-    J6zMJARl4fm5KvHxiunjgX/B/Qa5NyzIYV1mYyYalC7mRmA+K1yFB36uFPbTjb6a
-    NPQM7wW6MIO1uivwZoMmagw8tS4TxU5f0HMROmCH6eDR6u6R1gbkCF/DIogNWySD
-    HzqLDdx8geHmcd78f98/RmRNHbOjV2cHfw7eZ9dJLU0ByrmL9KMhlt7qOTHVubIG
-    vP7rIZyfCo5+6hYJtjvXWTm7oMo6OGmdwBka/Ac+r475M6FllGD+y0UnVTgQk7uM
-    mlL9Y+QN6ReBcHy3PWp08Jf7ILtRX7MJqY7jQ25LEcou31JlIO0KMyoIXAsA/x8+
-    H6j8ySX11+VpufJfUIX70r9xuJ/ztg8du7Q8eW6xgx2gFNkOwb2WAePEUcvAumIj
-    XmgVbBR664YWyWjAyNh8dXhGJtHE5VM7gT+/NpGIfHIDmhAWY1wGZtKb9XXMIx5W
-    WqJJZsae1bSoQvK3
-    -----END CERTIFICATE-----
 
 jobs:
   source:
@@ -117,33 +92,28 @@ jobs:
     timeout-minutes: 6
     steps:
       - *source
-      - &protection
-        name: Prepare artifact protection
+      - name: Verify Release signing credentials
+        if: inputs.build_type == 'release'
+        env:
+          KEYSTORE: ${{ secrets.FCBOARD_RELEASE_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.FCBOARD_RELEASE_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.FCBOARD_RELEASE_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.FCBOARD_RELEASE_KEY_PASSWORD }}
         run: |
-          set -eu
-          mkdir -p "$RUNNER_TEMP/sealed"
-          printf '%s\n' "$RECIPIENT" > "$RUNNER_TEMP/recipient.pem"
-          cat > "$RUNNER_TEMP/seal" <<'SEAL'
-          #!/usr/bin/env bash
           set -euo pipefail
-          exec >/dev/null 2>&1
-          name=$1
-          shift
-          tmp=$(mktemp)
-          trap 'rm -- "$tmp"' EXIT
-          tar -cf - -- "$@" | openssl cms -encrypt -binary -stream -aes-256-gcm -outform DER \
-            -recip "$RUNNER_TEMP/recipient.pem" -keyopt rsa_padding_mode:oaep -keyopt rsa_oaep_md:sha256 -out "$tmp"
-          mv "$tmp" "$RUNNER_TEMP/sealed/$name.cms"
-          SEAL
-      - name: Protect a non-source sample
-        run: |
+          umask 077
           cd "$RUNNER_TEMP"
-          echo "Fcboard delivery check" > check.txt
-          bash "$RUNNER_TEMP/seal" check check.txt
+          store=$(mktemp)
+          trap 'rm -- "$store"' EXIT
+          printf '%s' "$KEYSTORE" | tr -d '[:space:]' | base64 --decode > "$store"
+          unset KEYSTORE
+          keytool -certreq -keystore "$store" -alias "$KEY_ALIAS" -storepass:env STORE_PASSWORD -keypass:env KEY_PASSWORD >/dev/null 2>&1
+      - name: Verify ordinary ZIP delivery
+        run: echo "Fcboard delivery check" > "$RUNNER_TEMP/check.txt"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: Delivery-check
-          path: ${{ runner.temp }}/sealed/check.cms
+          path: ${{ runner.temp }}/check.txt
           retention-days: 1
           if-no-files-found: error
 
@@ -212,7 +182,6 @@ jobs:
     timeout-minutes: 60
     steps:
       - *source
-      - *protection
       - name: Resolve Android version
         env:
           REQUESTED_VERSION: ${{ inputs.version_name }}
@@ -272,6 +241,25 @@ jobs:
           exec >/dev/null 2>&1
           export GITHUB_STEP_SUMMARY=/dev/null
           pnpm install --frozen-lockfile --ignore-scripts
+      - name: Minify directly copied browser modules and exclude type declarations
+        run: |
+          set -euo pipefail
+          exec >/dev/null 2>&1
+          mv app/peer/peerTypes.d.ts "$RUNNER_TEMP/"
+          node --input-type=module <<'JS'
+          import { readdir, readFile, writeFile } from "node:fs/promises";
+          import { transformWithEsbuild } from "vite";
+          for (const dir of ["app/peer", "public"]) {
+            for (const name of await readdir(dir)) {
+              if (!name.endsWith(".js")) continue;
+              const file = dir + "/" + name;
+              const result = await transformWithEsbuild(await readFile(file, "utf8"), file, {
+                loader: "js", minify: true, sourcemap: false, target: "es2020"
+              });
+              await writeFile(file, result.code);
+            }
+          }
+          JS
       - name: Prepare native translation and dictionary assets
         run: |
           exec >/dev/null 2>&1
@@ -348,7 +336,7 @@ jobs:
             fi
             signing_temp=$(mktemp "$RUNNER_TEMP/fcboard-signing.XXXXXX")
             export FCBOARD_SIGNING_STORE_FILE="$signing_temp"
-            printf '%s' "$FCBOARD_RELEASE_KEYSTORE" | base64 --decode > "$signing_temp"
+            printf '%s' "$FCBOARD_RELEASE_KEYSTORE" | tr -d '[:space:]' | base64 --decode > "$signing_temp"
           fi
           unset FCBOARD_RELEASE_KEYSTORE
           for delay in 30 90 0; do
@@ -405,46 +393,37 @@ jobs:
             fi
           done
           printf 'APK signing certificate SHA-256 `%s`\n' "$signer" >> "$GITHUB_STEP_SUMMARY"
-      - name: Protect verified APKs
-        id: sealed
-        if: ${{ !cancelled() && steps.apk-verification.outcome == 'success' }}
-        run: |
-          set -eu
-          cd "android/app/build/outputs/apk/$FCBOARD_BUILD_TYPE"
-          for abi in arm64-v8a armeabi-v7a x86 x86_64; do
-            bash "$RUNNER_TEMP/seal" "$abi" *-"$abi-$FCBOARD_BUILD_TYPE.apk"
-          done
       - name: Upload Android APK (arm64-v8a)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         timeout-minutes: 3
-        if: ${{ !cancelled() && steps.sealed.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.apk-verification.outcome == 'success' }}
         with:
           name: Fcboard-${{ env.FCBOARD_BUILD_TYPE }}-Android-APK-arm64-v8a
-          path: ${{ runner.temp }}/sealed/arm64-v8a.cms
+          path: android/app/build/outputs/apk/${{ env.FCBOARD_BUILD_TYPE }}/*-arm64-v8a-${{ env.FCBOARD_BUILD_TYPE }}.apk
           if-no-files-found: error
       - name: Upload Android APK (armeabi-v7a)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         timeout-minutes: 3
-        if: ${{ !cancelled() && steps.sealed.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.apk-verification.outcome == 'success' }}
         with:
           name: Fcboard-${{ env.FCBOARD_BUILD_TYPE }}-Android-APK-armeabi-v7a
-          path: ${{ runner.temp }}/sealed/armeabi-v7a.cms
+          path: android/app/build/outputs/apk/${{ env.FCBOARD_BUILD_TYPE }}/*-armeabi-v7a-${{ env.FCBOARD_BUILD_TYPE }}.apk
           if-no-files-found: error
       - name: Upload Android APK (x86)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         timeout-minutes: 3
-        if: ${{ !cancelled() && steps.sealed.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.apk-verification.outcome == 'success' }}
         with:
           name: Fcboard-${{ env.FCBOARD_BUILD_TYPE }}-Android-APK-x86
-          path: ${{ runner.temp }}/sealed/x86.cms
+          path: android/app/build/outputs/apk/${{ env.FCBOARD_BUILD_TYPE }}/*-x86-${{ env.FCBOARD_BUILD_TYPE }}.apk
           if-no-files-found: error
       - name: Upload Android APK (x86_64)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         timeout-minutes: 3
-        if: ${{ !cancelled() && steps.sealed.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.apk-verification.outcome == 'success' }}
         with:
           name: Fcboard-${{ env.FCBOARD_BUILD_TYPE }}-Android-APK-x86_64
-          path: ${{ runner.temp }}/sealed/x86_64.cms
+          path: android/app/build/outputs/apk/${{ env.FCBOARD_BUILD_TYPE }}/*-x86_64-${{ env.FCBOARD_BUILD_TYPE }}.apk
           if-no-files-found: error
       - name: Prepare verified browser OCR and translation assets
         run: |
@@ -471,6 +450,7 @@ jobs:
           export GITHUB_STEP_SUMMARY=/dev/null
           python3 scripts/apk-size-report.py
       - name: Verify Android unit tests and lint
+        id: android-tests
         if: ${{ !cancelled() && steps.android-package.outcome == 'success' && env.FCBOARD_BUILD_TYPE == 'debug' }}
         working-directory: android
         run: |
@@ -502,6 +482,7 @@ jobs:
           done
           exit 1
       - name: Verify offline handwriting, speech, narration and screen capture on Android
+        id: device-tests
         if: ${{ !cancelled() && steps.android-package.outcome == 'success' && env.FCBOARD_BUILD_TYPE == 'debug' }}
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
         with:
@@ -514,20 +495,21 @@ jobs:
           script: |
             adb shell settings put secure immersive_mode_confirmations confirmed >/dev/null 2>&1
             bash scripts/verify-android-runtime.sh >/dev/null 2>&1
-      - name: Protect Android verification
+      - name: Summarize Android checks without logs or source snippets
         if: ${{ !cancelled() }}
         run: |
-          files=()
-          for path in android/app/build/reports android/projection/build/reports/lint-results* android/app/build/outputs/androidTest-results android/app/build/outputs/connected_android_test_additional_output; do
-            if [[ -e "$path" ]]; then files+=("$path"); fi
-          done
-          if (( ${#files[@]} )); then bash "$RUNNER_TEMP/seal" Android "${files[@]}"; fi
+          cat > "$RUNNER_TEMP/Android-results.txt" <<'SUMMARY'
+          android-package: ${{ steps.android-package.outcome }}
+          apk-verification: ${{ steps.apk-verification.outcome }}
+          android-tests: ${{ steps.android-tests.outcome }}
+          device-tests: ${{ steps.device-tests.outcome }}
+          SUMMARY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: ${{ !cancelled() }}
         with:
           name: Fcboard-Android-verification
-          path: ${{ runner.temp }}/sealed/Android.cms
-          if-no-files-found: warn
+          path: ${{ runner.temp }}/Android-results.txt
+          if-no-files-found: error
       - name: Install browser for layout and interaction checks
         if: ${{ !cancelled() && steps.web-package.outcome == 'success' }}
         run: |
@@ -535,33 +517,34 @@ jobs:
           export GITHUB_STEP_SUMMARY=/dev/null
           pnpm exec playwright install --with-deps chromium
       - name: Verify production whiteboard interactions
+        id: browser-tests
         if: ${{ !cancelled() && steps.web-package.outcome == 'success' }}
         run: |
           exec >/dev/null 2>&1
           export GITHUB_STEP_SUMMARY=/dev/null
           node scripts/fetch-courseware-fixtures.mjs
           pnpm exec playwright test --config config/playwright.config.ts
-      - name: Protect UI verification
+      - name: Summarize UI checks without logs or source snippets
         if: ${{ !cancelled() }}
         run: |
-          files=()
-          for path in test-results; do
-            if [[ -e "$path" ]]; then files+=("$path"); fi
-          done
-          if (( ${#files[@]} )); then bash "$RUNNER_TEMP/seal" UI "${files[@]}"; fi
+          cat > "$RUNNER_TEMP/UI-results.txt" <<'SUMMARY'
+          web-package: ${{ steps.web-package.outcome }}
+          browser-tests: ${{ steps.browser-tests.outcome }}
+          SUMMARY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: ${{ !cancelled() }}
         with:
           name: Fcboard-UI-verification
-          path: ${{ runner.temp }}/sealed/UI.cms
-          if-no-files-found: warn
-      - name: Protect web distribution
-        run: |
-          cd app/build
-          bash "$RUNNER_TEMP/seal" Web .
+          path: ${{ runner.temp }}/UI-results.txt
+          if-no-files-found: error
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         timeout-minutes: 3
         with:
           name: Fcboard-Web
-          path: ${{ runner.temp }}/sealed/Web.cms
+          path: |
+            app/build
+            !app/build/**/*.map
+            !app/build/**/*.ts
+            !app/build/**/*.tsx
+            !app/build/**/*.jsx
           if-no-files-found: error
