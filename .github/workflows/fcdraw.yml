@@ -244,9 +244,12 @@ jobs:
       - name: Minify directly copied browser modules and exclude type declarations
         run: |
           set -euo pipefail
-          exec >/dev/null 2>&1
-          mv app/peer/peerTypes.d.ts "$RUNNER_TEMP/"
-          node --input-type=module <<'JS'
+          mv app/peer/peerTypes.d.ts "$RUNNER_TEMP/" 2>/dev/null || {
+            echo "::error::Could not exclude browser type declarations."
+            exit 1
+          }
+          trap 'echo "::error::Browser module minification failed. Source diagnostics are private."' ERR
+          node --input-type=module >/dev/null 2>&1 <<'JS'
           import { readdir, readFile, writeFile } from "node:fs/promises";
           import { transformWithEsbuild } from "vite";
           for (const dir of ["app/peer", "public"]) {
@@ -254,7 +257,9 @@ jobs:
               if (!name.endsWith(".js")) continue;
               const file = dir + "/" + name;
               const result = await transformWithEsbuild(await readFile(file, "utf8"), file, {
-                loader: "js", minify: true, sourcemap: false, target: "es2020"
+                loader: "js", minify: true, sourcemap: false, target: "es2020",
+                // Preserve top-level await in directly copied ES modules.
+                supported: { "top-level-await": true }
               });
               await writeFile(file, result.code);
             }
