@@ -1,0 +1,374 @@
+name: Fcboard verification and Android APK
+
+on:
+  push:
+    branches: [main, codex/offline-arm-interactive-math, fyusy]
+  workflow_dispatch:
+    inputs:
+      build_type:
+        description: Release APKs are signed and non-debuggable
+        type: choice
+        options: [release, debug]
+        default: release
+      version_name:
+        description: "version(e.g., 1.3.29)"
+        type: string
+        required: false
+
+# Node 24 fetch otherwise ignores the runner's trusted proxy environment.
+env:
+  NODE_USE_ENV_PROXY: "1"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fcboard-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.28.2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - run: pnpm check
+      - run: pnpm lint
+      - name: Lint cloud sharing service
+        run: pnpm exec eslint --max-warnings=0 services/board-share/*.mjs
+      - run: pnpm test:other
+      - run: pnpm test
+      - name: Verify offline teaching resource assets
+        run: |
+          pnpm exec eslint --max-warnings=0 config/resourceAssets.mjs packages/fcboard/tests/resourceAssets.test.mjs
+          node --test packages/fcboard/tests/resourceAssets.test.mjs
+      - name: Verify optional IndexTTS adapter
+        run: python -m unittest discover -s services/index-tts -p 'test_*.py'
+
+  android:
+    env:
+      FCBOARD_BUILD_TYPE: ${{ inputs.build_type || 'debug' }}
+      GRADLE_RO_DEP_CACHE: ${{ github.workspace }}/android/gradle/dependencies
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Resolve Android version
+        env:
+          REQUESTED_VERSION: ${{ inputs.version_name }}
+        run: |
+          set -euo pipefail
+          code=$((GITHUB_RUN_NUMBER + 5))
+          # Start 1.3.29 at code 288 and keep the existing APK code sequence.
+          name=${REQUESTED_VERSION:-1.3.$((29 + code - 288))}
+          if [[ ! "$name" =~ ^[0-9]+([.][0-9]+){1,2}$ || ${#name} -gt 32 ]]; then
+            echo "::error::Use a version such as 1.3 or 1.3.29"
+            exit 1
+          fi
+          echo "FCBOARD_VERSION_NAME=$name" >> "$GITHUB_ENV"
+          echo "FCBOARD_VERSION_CODE=$code" >> "$GITHUB_ENV"
+          echo "Android $FCBOARD_BUILD_TYPE $name ($code)" >> "$GITHUB_STEP_SUMMARY"
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.28.2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - uses: android-actions/setup-android@v4
+        with:
+          cmdline-tools-version: 14742923
+          packages: platform-tools platforms;android-37.0 build-tools;36.0.0
+          log-accepted-android-sdk-licenses: false
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          cache-read-only: false
+      - name: Route Maven Central dependencies through its Google mirror
+        run: |
+          gradle_user_home="${GRADLE_USER_HOME:-$HOME/.gradle}"
+          mkdir -p "$gradle_user_home/init.d"
+          cat > "$gradle_user_home/init.d/fcboard-maven-central.init.gradle" <<'GRADLE'
+          import org.gradle.api.artifacts.repositories.MavenArtifactRepository
+
+          def mirrorMavenCentral = { repositories ->
+              repositories.withType(MavenArtifactRepository).all { repository ->
+                  if (repository.url?.host == 'repo.maven.apache.org') {
+                      repository.setUrl('https://maven-central.storage-download.googleapis.com/maven2/')
+                  }
+              }
+          }
+
+          gradle.beforeSettings { settings ->
+              mirrorMavenCentral(settings.pluginManagement.repositories)
+              mirrorMavenCentral(settings.dependencyResolutionManagement.repositories)
+          }
+          gradle.beforeProject { project ->
+              mirrorMavenCentral(project.buildscript.repositories)
+              mirrorMavenCentral(project.repositories)
+          }
+          GRADLE
+      - run: pnpm install --frozen-lockfile --ignore-scripts
+      - name: Prepare native translation and dictionary assets
+        run: |
+          node scripts/fetch-local-models.mjs --native
+          python3 scripts/fetch-dictionary.py
+      - name: Package Android visual interaction assets without browser inference
+        timeout-minutes: 8
+        run: pnpm --dir app exec vite build
+        env:
+          VITE_NATIVE_INFERENCE: "true"
+          VITE_PEER_SIGNAL_ORIGIN: ${{ vars.FCBOARD_PEER_SIGNAL_ORIGIN }}
+          NODE_OPTIONS: "--max-old-space-size=6144"
+          VITE_APP_ENABLE_TRACKING: "false"
+          VITE_APP_DISABLE_SENTRY: "true"
+      - run: pnpm --dir app exec cap sync android
+        env:
+          VITE_NATIVE_INFERENCE: "true"
+      - name: Bundle native inference models outside WebView
+        run: node scripts/prepare-native-inference.mjs
+      - uses: actions/cache@v4
+        with:
+          path: |
+            android/app/src/main/assets/speech/zh-en
+            android/app/src/main/assets/speech/vad
+            android/app/src/main/assets/speech/kws
+            android/app/src/main/assets/speech/speakers
+          key: fcboard-speech-${{ hashFiles('scripts/speech-models.json') }}
+      - name: Bundle offline speech and speaker models
+        run: node scripts/fetch-speech-models.mjs
+      - uses: actions/cache@v4
+        with:
+          path: android/app/libs/sherpa-onnx-1.13.8.aar
+          key: fcboard-sherpa-runtime-${{ hashFiles('scripts/speech-models.json') }}
+      - name: Prepare verified native ONNX runtimes without duplicate libraries
+        run: |
+          python3 -m unittest discover -s scripts -p test_android_ort.py
+          python3 scripts/prepare-android-ort.py
+      - name: Bundle verified offline Digital Ink models
+        run: python3 scripts/fetch-ink-models.py
+      - name: Package Android
+        id: android-package
+        working-directory: android
+        env:
+          FCBOARD_GOOGLE_DRIVE_CLIENT_ID: ${{ vars.FCBOARD_GOOGLE_DRIVE_CLIENT_ID }}
+          FCBOARD_GOOGLE_DRIVE_CLIENT_SECRET: ${{ secrets.FCBOARD_GOOGLE_DRIVE_CLIENT_SECRET }}
+          FCBOARD_ONEDRIVE_CLIENT_ID: ${{ vars.FCBOARD_ONEDRIVE_CLIENT_ID }}
+          FCBOARD_BAIDU_DRIVE_CLIENT_ID: ${{ vars.FCBOARD_BAIDU_DRIVE_CLIENT_ID }}
+          FCBOARD_BAIDU_DRIVE_CLIENT_SECRET: ${{ secrets.FCBOARD_BAIDU_DRIVE_CLIENT_SECRET }}
+          FCBOARD_BAIDU_DRIVE_APP_NAME: ${{ vars.FCBOARD_BAIDU_DRIVE_APP_NAME }}
+          FCBOARD_RELEASE_KEYSTORE: ${{ inputs.build_type == 'release' && secrets.FCBOARD_RELEASE_KEYSTORE_BASE64 || '' }}
+          FCBOARD_SIGNING_STORE_PASSWORD: ${{ inputs.build_type == 'release' && secrets.FCBOARD_RELEASE_KEYSTORE_PASSWORD || '' }}
+          FCBOARD_SIGNING_KEY_ALIAS: ${{ inputs.build_type == 'release' && secrets.FCBOARD_RELEASE_KEY_ALIAS || '' }}
+          FCBOARD_SIGNING_KEY_PASSWORD: ${{ inputs.build_type == 'release' && secrets.FCBOARD_RELEASE_KEY_PASSWORD || '' }}
+        run: |
+          set -euo pipefail
+          chmod +x gradlew
+          log=$(mktemp)
+          signing_temp=
+          trap 'rm -f "$log"; if [ -n "$signing_temp" ]; then rm -f "$signing_temp"; fi' EXIT
+          if [ "$FCBOARD_BUILD_TYPE" = release ]; then
+            if [ -z "$FCBOARD_RELEASE_KEYSTORE" ] || [ -z "$FCBOARD_SIGNING_STORE_PASSWORD" ] ||
+               [ -z "$FCBOARD_SIGNING_KEY_ALIAS" ] || [ -z "$FCBOARD_SIGNING_KEY_PASSWORD" ]; then
+              echo "::error::Set all four FCBOARD_RELEASE_* signing secrets before packaging Release."
+              exit 1
+            fi
+            signing_temp=$(mktemp "$RUNNER_TEMP/fcboard-signing.XXXXXX")
+            export FCBOARD_SIGNING_STORE_FILE="$signing_temp"
+            printf '%s' "$FCBOARD_RELEASE_KEYSTORE" | base64 --decode > "$signing_temp"
+          fi
+          unset FCBOARD_RELEASE_KEYSTORE
+          for delay in 30 90 0; do
+            if ./gradlew ":app:assemble${FCBOARD_BUILD_TYPE^}" --no-daemon 2>&1 | tee "$log"; then
+              exit 0
+            fi
+            if [ "$delay" -eq 0 ]; then exit 1; fi
+            if grep -Eq 'maven-central\.storage-download\.googleapis\.com.*429' "$log"; then
+              reason="Maven Central rate limited dependency resolution"
+            elif grep -Fq 'ZipException: Archive is not a ZIP archive' "$log" &&
+                 grep -Fq 'Install NDK (Side by side)' "$log" &&
+                 grep -Fq 'InstallFailedException' "$log"; then
+              reason="The Android SDK manager received an invalid NDK archive"
+            else
+              exit 1
+            fi
+            echo "$reason. Retrying in ${delay}s."
+            sleep "$delay"
+          done
+      - name: Verify Android APK signatures and debug flags
+        id: apk-verification
+        run: |
+          set -euo pipefail
+          expected=true
+          if [ "$FCBOARD_BUILD_TYPE" = release ]; then expected=false; fi
+          shopt -s nullglob
+          output_dir="android/app/build/outputs/apk/$FCBOARD_BUILD_TYPE"
+          signer=
+          for abi in arm64-v8a armeabi-v7a x86 x86_64; do
+            apks=("$output_dir/"*-"$abi-$FCBOARD_BUILD_TYPE.apk")
+            if [ "${#apks[@]}" -ne 1 ]; then
+              echo "::error::Expected one $FCBOARD_BUILD_TYPE APK for $abi"
+              exit 1
+            fi
+            digest=$("$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "${apks[0]}" |
+              awk '/^Signer #[0-9]+ certificate SHA-256 digest:/ {print $NF}')
+            if [[ ! "$digest" =~ ^[[:xdigit:]]{64}$ || ( -n "$signer" && "$digest" != "$signer" ) ]]; then
+              echo "::error::Expected one matching signing certificate across all APKs ($abi)"
+              exit 1
+            fi
+            signer=$digest
+            analyzer="$ANDROID_HOME/cmdline-tools/latest/bin/apkanalyzer"
+            if [[ $("$analyzer" manifest version-code "${apks[0]}") != "$FCBOARD_VERSION_CODE" ||
+                  $("$analyzer" manifest version-name "${apks[0]}") != "$FCBOARD_VERSION_NAME" ]]; then
+              echo "::error::Unexpected Android version for $abi"
+              exit 1
+            fi
+            debuggable=$("$analyzer" manifest debuggable "${apks[0]}")
+            if [ "$debuggable" != "$expected" ]; then
+              echo "::error::$abi has debuggable=$debuggable, expected $expected"
+              exit 1
+            fi
+          done
+          printf 'APK signing certificate SHA-256 `%s`\n' "$signer" >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload Android APK (arm64-v8a)
+        uses: actions/upload-artifact@v4
+        timeout-minutes: 3
+        if: ${{ !cancelled() && steps.apk-verification.outcome == 'success' }}
+        with:
+          name: Fcboard-${{ env.FCBOARD_BUILD_TYPE }}-Android-APK-arm64-v8a
+          path: android/app/build/outputs/apk/${{ env.FCBOARD_BUILD_TYPE }}/*-arm64-v8a-${{ env.FCBOARD_BUILD_TYPE }}.apk
+          if-no-files-found: error
+      - name: Upload Android APK (armeabi-v7a)
+        uses: actions/upload-artifact@v4
+        timeout-minutes: 3
+        if: ${{ !cancelled() && steps.apk-verification.outcome == 'success' }}
+        with:
+          name: Fcboard-${{ env.FCBOARD_BUILD_TYPE }}-Android-APK-armeabi-v7a
+          path: android/app/build/outputs/apk/${{ env.FCBOARD_BUILD_TYPE }}/*-armeabi-v7a-${{ env.FCBOARD_BUILD_TYPE }}.apk
+          if-no-files-found: error
+      - name: Upload Android APK (x86)
+        uses: actions/upload-artifact@v4
+        timeout-minutes: 3
+        if: ${{ !cancelled() && steps.apk-verification.outcome == 'success' }}
+        with:
+          name: Fcboard-${{ env.FCBOARD_BUILD_TYPE }}-Android-APK-x86
+          path: android/app/build/outputs/apk/${{ env.FCBOARD_BUILD_TYPE }}/*-x86-${{ env.FCBOARD_BUILD_TYPE }}.apk
+          if-no-files-found: error
+      - name: Upload Android APK (x86_64)
+        uses: actions/upload-artifact@v4
+        timeout-minutes: 3
+        if: ${{ !cancelled() && steps.apk-verification.outcome == 'success' }}
+        with:
+          name: Fcboard-${{ env.FCBOARD_BUILD_TYPE }}-Android-APK-x86_64
+          path: android/app/build/outputs/apk/${{ env.FCBOARD_BUILD_TYPE }}/*-x86_64-${{ env.FCBOARD_BUILD_TYPE }}.apk
+          if-no-files-found: error
+      - name: Prepare verified browser OCR and translation assets
+        run: |
+          node scripts/fetch-ocr-models.mjs
+          node scripts/fetch-local-models.mjs
+      - name: Package whiteboard web assets
+        id: web-package
+        timeout-minutes: 8
+        run: pnpm --dir app exec vite build
+        env:
+          VITE_PEER_SIGNAL_ORIGIN: ${{ vars.FCBOARD_PEER_SIGNAL_ORIGIN }}
+          NODE_OPTIONS: "--max-old-space-size=6144"
+          VITE_APP_ENABLE_TRACKING: "false"
+          VITE_APP_DISABLE_SENTRY: "true"
+      - name: Report packaged models and native library sizes
+        if: ${{ !cancelled() && steps.android-package.outcome == 'success' }}
+        run: python3 scripts/apk-size-report.py >> "$GITHUB_STEP_SUMMARY"
+      - name: Verify Android unit tests and lint
+        if: ${{ !cancelled() && steps.android-package.outcome == 'success' && env.FCBOARD_BUILD_TYPE == 'debug' }}
+        working-directory: android
+        run: ./gradlew ":app:testDebugUnitTest" ":app:lintDebug" :projection:lintDebug --no-daemon
+      - name: Enable emulator acceleration
+        if: ${{ !cancelled() && steps.android-package.outcome == 'success' && env.FCBOARD_BUILD_TYPE == 'debug' }}
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Install and verify emulator with download retries
+        if: ${{ !cancelled() && steps.android-package.outcome == 'success' && env.FCBOARD_BUILD_TYPE == 'debug' }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libpulse0
+          for attempt in 1 2 3; do
+            if sdkmanager --install emulator --channel=0 && "$ANDROID_HOME/emulator/emulator" -version; then
+              exit 0
+            fi
+            echo "Emulator download attempt $attempt failed; retrying the SDK installation."
+            sdkmanager --uninstall emulator || true
+            sleep 5
+          done
+          exit 1
+      - name: Verify offline handwriting, speech, narration and screen capture on Android
+        if: ${{ !cancelled() && steps.android-package.outcome == 'success' && env.FCBOARD_BUILD_TYPE == 'debug' }}
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 35
+          arch: x86_64
+          target: default
+          disable-animations: true
+          # Headless runs reported invalid Vulkan color buffers before WebView stopped replying.
+          emulator-options: -no-window -no-snapshot -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none -feature -Vulkan
+          script: |
+            adb shell settings put secure immersive_mode_confirmations confirmed
+            bash scripts/verify-android-runtime.sh
+      - uses: actions/upload-artifact@v4
+        timeout-minutes: 3
+        if: always()
+        with:
+          name: Fcboard-Android-verification
+          path: |
+            android/app/build/reports
+            android/projection/build/reports/lint-results*
+            android/app/build/outputs/androidTest-results
+            android/app/build/outputs/connected_android_test_additional_output
+          if-no-files-found: warn
+      - name: Install browser for layout and interaction checks
+        if: ${{ !cancelled() && steps.web-package.outcome == 'success' }}
+        run: pnpm exec playwright install --with-deps chromium
+      - name: Verify production whiteboard interactions
+        if: ${{ !cancelled() && steps.web-package.outcome == 'success' }}
+        run: |
+          node scripts/fetch-courseware-fixtures.mjs
+          pnpm exec playwright test --config config/playwright.config.ts
+      - uses: actions/upload-artifact@v4
+        timeout-minutes: 3
+        if: always()
+        with:
+          name: Fcboard-UI-verification
+          path: test-results
+          if-no-files-found: warn
+      - uses: actions/upload-artifact@v4
+        timeout-minutes: 3
+        with:
+          name: Fcboard-Web
+          path: app/build
+          if-no-files-found: error
+      - name: Upload deployable live-share service and matching viewer
+        timeout-minutes: 3
+        uses: actions/upload-artifact@v4
+        with:
+          name: Fcboard-Live-Share
+          path: |
+            services/board-share/server.mjs
+            services/board-share/transfers.mjs
+            services/board-share/peerServer.mjs
+            services/board-share/package.json
+            services/board-share/README.md
+            services/board-share/deploy
+            app/build
+          if-no-files-found: error
