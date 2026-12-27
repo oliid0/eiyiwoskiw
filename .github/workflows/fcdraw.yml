@@ -197,7 +197,15 @@ jobs:
         run: npm ci --prefix windows --no-audit --no-fund 2>&1 | node windows/ci-report.mjs
       - name: Install the x64 MSVC toolchain
         id: toolchain
-        run: rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+        shell: pwsh
+        run: |
+          # The vendored OpenSSL MSVC build needs native Perl, not Git Bash's MSYS Perl.
+          $nativePerl = Get-Command perl.exe -CommandType Application -All |
+            Where-Object { (& $_.Source -e 'print $^O') -eq 'MSWin32' } |
+            Select-Object -First 1
+          if (!$nativePerl) { throw "No Win32 Perl available for OpenSSL" }
+          "OPENSSL_SRC_PERL=$($nativePerl.Source)" >> $env:GITHUB_ENV
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
       - name: Prepare offline translation models
         id: translation
         if: &windows_inputs ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
