@@ -201,8 +201,25 @@ jobs:
         run: node scripts/fetch-local-models.mjs --native 2>&1 | node windows/ci-report.mjs
       - name: Prepare speech, wake and speaker models
         run: node scripts/fetch-speech-models.mjs 2>&1 | node windows/ci-report.mjs
-      - name: Prepare dictionary
-        run: python scripts/fetch-dictionary.py 2>&1 | node windows/ci-report.mjs
+      - name: Download pinned dictionary data
+        id: dictionary_data
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cache = New-Item -ItemType Directory -Force -Path .cache/fcboard-dictionary
+          $manifest = Get-Content -Raw -Encoding utf8 scripts/dictionary.json | ConvertFrom-Json
+          foreach ($entry in $manifest.files) {
+            $file = Join-Path $cache.FullName $entry.name
+            curl.exe --silent --fail --location --retry 3 --retry-all-errors --max-time 180 --output $file $entry.url
+            if ($LASTEXITCODE -ne 0) { throw "Dictionary download failed with curl exit $LASTEXITCODE" }
+            if ((Get-Item -LiteralPath $file).Length -ne $entry.size -or
+                (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $entry.sha256) {
+              throw "Dictionary checksum mismatch"
+            }
+          }
+      - name: Prepare verified dictionary
+        id: dictionary
+        run: python -X utf8 scripts/fetch-dictionary.py 2>&1 | node windows/ci-report.mjs
       - name: Build the Windows whiteboard
         id: editor
         run: npm --prefix windows run editor 2>&1 | node windows/ci-report.mjs
@@ -216,12 +233,6 @@ jobs:
         id: adapters
         if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         run: npm --prefix windows run test:adapters 2>&1 | node windows/ci-report.mjs
-      - name: Check the production Capawesome bridge and editor
-        id: ui
-        if: ${{ !cancelled() && steps.bridge.outcome == 'success' }}
-        run: |
-          pnpm exec playwright install chromium --only-shell
-          npm --prefix windows run test:ui 2>&1 | node windows/ci-report.mjs
       - name: Build the x64 release and MSI
         id: release
         if: ${{ !cancelled() && steps.bridge.outcome == 'success' }}
@@ -242,14 +253,20 @@ jobs:
             exit 1
           fi
           echo "exists=true" >> "$GITHUB_OUTPUT"
-      - name: Test native input geometry and Windows components
-        id: native
-        if: ${{ !cancelled() && steps.bridge.outcome == 'success' }}
-        run: npm --prefix windows run test:native 2>&1 | node windows/ci-report.mjs
       - name: Package and verify extracted MSI and portable files
         id: portable
         if: ${{ !cancelled() && steps.release.outcome == 'success' && steps.binary.outputs.exists == 'true' }}
         run: pwsh -NoProfile -File ./windows/package-portable.ps1 2>&1 | node windows/ci-report.mjs
+      - name: Check the production Capawesome bridge and editor
+        id: ui
+        if: ${{ !cancelled() && steps.binary.outputs.exists == 'true' }}
+        run: |
+          pnpm exec playwright install chromium --only-shell
+          npm --prefix windows run test:ui 2>&1 | node windows/ci-report.mjs
+      - name: Test native input geometry and Windows components
+        id: native
+        if: ${{ !cancelled() && steps.binary.outputs.exists == 'true' }}
+        run: npm --prefix windows run test:native 2>&1 | node windows/ci-report.mjs
       - name: Test offline wake, speech, enhancement, translation, handwriting and magic pen workers
         id: models
         if: ${{ !cancelled() && steps.binary.outputs.exists == 'true' }}
@@ -301,6 +318,8 @@ jobs:
         run: |
           cat > "$RUNNER_TEMP/Windows-results.txt" <<'SUMMARY'
           dependencies: ${{ steps.dependencies.outcome }}
+          dictionary_data: ${{ steps.dictionary_data.outcome }}
+          dictionary: ${{ steps.dictionary.outcome }}
           adapters: ${{ steps.adapters.outcome }}
           editor: ${{ steps.editor.outcome }}
           guest: ${{ steps.guest.outcome }}
