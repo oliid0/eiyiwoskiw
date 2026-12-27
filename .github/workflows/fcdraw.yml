@@ -196,13 +196,27 @@ jobs:
         id: dependencies
         run: npm ci --prefix windows --no-audit --no-fund 2>&1 | node windows/ci-report.mjs
       - name: Install the x64 MSVC toolchain
+        id: toolchain
         run: rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
       - name: Prepare offline translation models
+        id: translation
+        if: &windows_inputs ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         run: node scripts/fetch-local-models.mjs --native 2>&1 | node windows/ci-report.mjs
       - name: Prepare speech, wake and speaker models
-        run: node scripts/fetch-speech-models.mjs 2>&1 | node windows/ci-report.mjs
+        id: speech
+        if: *windows_inputs
+        run: |
+          set -eo pipefail
+          for delay in 0 10 30; do
+            sleep "$delay"
+            if node scripts/fetch-speech-models.mjs 2>&1 | node windows/ci-report.mjs; then
+              exit 0
+            fi
+          done
+          exit 1
       - name: Download pinned dictionary data
         id: dictionary_data
+        if: *windows_inputs
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -219,23 +233,30 @@ jobs:
           }
       - name: Prepare verified dictionary
         id: dictionary
+        if: ${{ !cancelled() && steps.dictionary_data.outcome == 'success' }}
         run: python -X utf8 scripts/fetch-dictionary.py 2>&1 | node windows/ci-report.mjs
       - name: Build the Windows whiteboard
         id: editor
+        if: *windows_inputs
         run: npm --prefix windows run editor 2>&1 | node windows/ci-report.mjs
       - name: Build the LAN guest
         id: guest
+        if: ${{ !cancelled() && steps.editor.outcome == 'success' }}
         run: npm --prefix windows run guest 2>&1 | node windows/ci-report.mjs
       - name: Sync Capawesome native bridge and production assets
         id: bridge
+        if: ${{ !cancelled() && steps.guest.outcome == 'success' }}
         run: npm --prefix windows run bridge 2>&1 | node windows/ci-report.mjs
       - name: Check Windows transformations and native imports
         id: adapters
-        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        if: *windows_inputs
         run: npm --prefix windows run test:adapters 2>&1 | node windows/ci-report.mjs
       - name: Build the x64 release and MSI
         id: release
-        if: ${{ !cancelled() && steps.bridge.outcome == 'success' }}
+        if: >-
+          ${{ !cancelled() && steps.toolchain.outcome == 'success' &&
+              steps.translation.outcome == 'success' && steps.speech.outcome == 'success' &&
+              steps.dictionary.outcome == 'success' && steps.bridge.outcome == 'success' }}
         env:
           REQUESTED_VERSION: ${{ needs.source.outputs.version }}
         run: |
@@ -318,6 +339,8 @@ jobs:
         run: |
           cat > "$RUNNER_TEMP/Windows-results.txt" <<'SUMMARY'
           dependencies: ${{ steps.dependencies.outcome }}
+          translation: ${{ steps.translation.outcome }}
+          speech: ${{ steps.speech.outcome }}
           dictionary_data: ${{ steps.dictionary_data.outcome }}
           dictionary: ${{ steps.dictionary.outcome }}
           adapters: ${{ steps.adapters.outcome }}
