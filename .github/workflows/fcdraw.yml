@@ -244,6 +244,19 @@ jobs:
         if: ${{ !cancelled() && steps.release.outcome == 'success' }}
         timeout-minutes: 3
         run: npm --prefix windows run test:desktop >/dev/null 2>&1
+      - name: Upload controlled Windows screenshots and step timings
+        if: ${{ !cancelled() && steps.release.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: windows-ui-evidence
+          path: |
+            windows/test-results/desktop-*.png
+            windows/test-results/editor-*.png
+            windows/test-results/ink-*.png
+            windows/test-results/desktop-steps.jsonl
+            windows/test-results/editor-steps.jsonl
+          if-no-files-found: warn
+          retention-days: 7
       - name: Summarize Windows checks without private logs
         if: ${{ !cancelled() }}
         run: |
