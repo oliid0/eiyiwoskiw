@@ -78,6 +78,10 @@ jobs:
             exit 0
           fi
           git init -q
+          # The shared project and APK must work with no desktop checkout or dependencies.
+          if [[ "$GITHUB_JOB" != windows ]]; then
+            git sparse-checkout set --no-cone '/*' '!/windows/'
+          fi
           if ! git fetch -q --no-tags --depth=1 "$repo" "$REVISION" >/dev/null 2>&1 ||
              ! git -c core.autocrlf=false -c core.longpaths=true checkout --detach -q FETCH_HEAD >/dev/null 2>&1 ||
              [[ "$(git rev-parse HEAD)" != "$REVISION" ]]; then
@@ -195,7 +199,13 @@ jobs:
       - name: Install Windows dependencies
         id: dependencies
         run: npm ci --prefix windows --no-audit --no-fund 2>&1 | node windows/ci-report.mjs
+      - name: Check Windows source formatting
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
+        run: |
+          pnpm exec eslint --max-warnings=0 --ext .js,.ts,.tsx windows 2>&1 | node windows/ci-report.mjs
+          pnpm exec prettier "windows/**/*.{css,scss,json,md,html,yml,yaml}" --ignore-path=.gitignore --check 2>&1 | node windows/ci-report.mjs
       - name: Install the x64 MSVC toolchain
+        if: ${{ !cancelled() && steps.dependencies.outcome == 'success' }}
         id: toolchain
         shell: pwsh
         run: |
@@ -393,15 +403,21 @@ jobs:
           node-version: 24
       - name: pnpm install --frozen-lockfile --ignore-scripts
         id: workspace
+        env:
+          REPORT_WINDOWS: ${{ inputs.build_target == 'windows' }}
         run: |
           exec >/dev/null 2>&1
+          test ! -e windows
+          if [[ "$REPORT_WINDOWS" == true ]] && git cat-file -e HEAD:windows/ci-report.mjs; then
+            git show HEAD:windows/ci-report.mjs > "$RUNNER_TEMP/ci-report.mjs"
+          fi
           export GITHUB_STEP_SUMMARY=/dev/null
           pnpm install --frozen-lockfile --ignore-scripts
           cat > "$RUNNER_TEMP/verify.sh" <<'CHECK'
           set -euo pipefail
           export GITHUB_STEP_SUMMARY=/dev/null
-          if [[ -f windows/ci-report.mjs ]]; then
-            "$@" 2>&1 | node windows/ci-report.mjs
+          if [[ -f "$RUNNER_TEMP/ci-report.mjs" ]]; then
+            "$@" 2>&1 | node "$RUNNER_TEMP/ci-report.mjs"
           else
             "$@" >/dev/null 2>&1
           fi
