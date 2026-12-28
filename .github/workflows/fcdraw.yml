@@ -292,10 +292,31 @@ jobs:
             exit 1
           fi
           echo "exists=true" >> "$GITHUB_OUTPUT"
+      - name: Upload Windows x64 release executable
+        if: ${{ !cancelled() && steps.binary.outputs.exists == 'true' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          path: windows/src-tauri/target/x86_64-pc-windows-msvc/release/fcboard-windows.exe
+          if-no-files-found: error
+          archive: false
+      - name: Upload Windows x64 installer
+        if: ${{ !cancelled() && hashFiles('windows/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          path: windows/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
+          if-no-files-found: error
+          archive: false
       - name: Package and verify extracted MSI and portable files
         id: portable
-        if: ${{ !cancelled() && steps.release.outcome == 'success' && steps.binary.outputs.exists == 'true' }}
+        if: ${{ !cancelled() && steps.binary.outputs.exists == 'true' }}
         run: pwsh -NoProfile -File ./windows/package-portable.ps1 2>&1 | node windows/ci-report.mjs
+      - name: Upload Windows x64 portable ZIP
+        if: ${{ !cancelled() && hashFiles('windows/dist/*-x64-Portable.zip') != '' }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          path: windows/dist/*-x64-Portable.zip
+          if-no-files-found: error
+          archive: false
       - name: Check the production Capawesome bridge and editor
         id: ui
         if: ${{ !cancelled() && steps.binary.outputs.exists == 'true' }}
@@ -323,21 +344,18 @@ jobs:
         env:
           PROBE_EXE: ${{ steps.portable.outputs.portable_exe }}
         run: |
+          # WebView2 150+ ignores remote debugging arguments from elevated
+          # hosts (tauri-apps/wry#1782). Run only the probe as an ordinary user.
+          set -eo pipefail
+          probe="$(mktemp -d)"
+          trap 'rm -rf -- "$probe"' EXIT
+          curl --fail --silent --show-error --location --retry 3 --max-time 60 \
+            https://github.com/gerardog/gsudo/releases/download/v2.6.1/gsudo.portable.zip -o "$probe/tool.zip"
+          (cd "$probe" && echo "21130bf178d7b9891207f00bff56f05b6b363ce9cec7b2d084e45fb12ee51f44  tool.zip" | sha256sum -c -)
+          unzip -q "$probe/tool.zip" x64/gsudo.exe -d "$probe"
           args=()
-          if [[ -n "$PROBE_EXE" ]]; then args=(-- "$PROBE_EXE"); fi
-          npm --prefix windows run test:desktop "${args[@]}" 2>&1 | node windows/ci-report.mjs
-      - name: Upload Windows x64 installer
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          path: windows/src-tauri/target/x86_64-pc-windows-msvc/release/bundle/msi/*.msi
-          if-no-files-found: error
-          archive: false
-      - name: Upload Windows x64 portable ZIP
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          path: windows/dist/*-x64-Portable.zip
-          if-no-files-found: error
-          archive: false
+          if [[ -n "$PROBE_EXE" ]]; then args=("$PROBE_EXE"); fi
+          "$probe/x64/gsudo.exe" --integrity Medium --wait node.exe windows/verify-windows.mjs "${args[@]}" 2>&1 | node windows/ci-report.mjs
       - name: Upload controlled Windows screenshots and step timings
         if: ${{ !cancelled() && steps.bridge.outcome == 'success' }}
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
