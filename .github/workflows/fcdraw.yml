@@ -352,7 +352,7 @@ jobs:
           curl --fail --silent --show-error --location --retry 3 --max-time 60 \
             https://github.com/gerardog/gsudo/releases/download/v2.6.1/gsudo.portable.zip -o "$probe/tool.zip"
           (cd "$probe" && echo "21130bf178d7b9891207f00bff56f05b6b363ce9cec7b2d084e45fb12ee51f44  tool.zip" | sha256sum -c -)
-          unzip -q "$probe/tool.zip" x64/gsudo.exe -d "$probe"
+          python -m zipfile -e "$probe/tool.zip" "$probe"
           args=()
           if [[ -n "$PROBE_EXE" ]]; then args=("$PROBE_EXE"); fi
           "$probe/x64/gsudo.exe" --integrity Medium --wait node.exe windows/verify-windows.mjs "${args[@]}" 2>&1 | node windows/ci-report.mjs
